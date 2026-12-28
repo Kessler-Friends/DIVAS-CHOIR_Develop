@@ -17,16 +17,25 @@ DIVASmain(
   categorical_rank = NULL,
   categorical_cull = FALSE,
   continuous_datablock = NULL,
-  categorical_method = c("mca", "nuclear_norm"),
+  categorical_method = c("mca", "nuclear_norm", "rank_constrained_nuclear_norm"),
   categorical_lambda_grid = NULL,
   categorical_simulate_null = TRUE,
   categorical_bootstrap_tol = 1e-7,
   categorical_null_nsim = 1000L,
-  categorical_cull_fraction = 0.5
+  categorical_cull_fraction = 0.5,
+  categorical_rank_grid = NULL,
+  categorical_cull_loadings = FALSE,
+  joint_loading_constraint = TRUE,
+  categorical_joint_loading_representation = c("latent_utility", "centered_indicator"),
+  categorical_joint_loading_seed = NULL
 )
 }
 \arguments{
-\item{categorical_cull_fraction}{Multiplier of the categorical null-angle bound, in (0, 0.5]. Defaults to 0.5 for categorical blocks.}
+\item{categorical_cull_fraction}{Multiplier of the categorical null-angle bound, in (0, 1]. Defaults to 0.5 for all categorical methods.}
+\item{categorical_cull_loadings}{When categorical culling is enabled, also require the loading-space perturbation to pass its relative null-angle cutoff when informative. Defaults to FALSE (score-only culling).}
+\item{joint_loading_constraint}{Include loading-space feasibility constraints for both continuous and categorical blocks in joint estimation (default TRUE). Uses the preprocessed continuous/MCA observations and a categorical loading representation for multinomial estimators. FALSE retains the legacy search.}
+\item{categorical_joint_loading_representation}{For multinomial estimators, "latent_utility" (default) uses a conditional Gumbel utility draw centered across subjects and within each variable's categories. "centered_indicator" retains the experimental probability-scale proxy. Ignored for MCA.}
+\item{categorical_joint_loading_seed}{Optional independent seed for latent loading draws, defaulting to seed. Each block uses a distinct derived seed; NULL with seed=NULL uses the current random stream. Does not affect signal fitting.}
 \item{categorical_simulate_null}{Compute categorical null diagnostics; required for culling.}
 \item{categorical_bootstrap_tol}{Nuclear refit tolerance; original/CV fits retain 1e-7.}
 \item{categorical_null_nsim}{Number of categorical null simulations, separate from nsim bootstrap samples. Defaults to 1000.}
@@ -48,11 +57,13 @@ DIVASmain(
 
 \item{categorical_datablock}{A list of categorical matrices or data.frames. Data.frames have samples as rows and categorical variables as columns; matrices have categories as rows and samples as columns.}
 
-\item{categorical_rank}{Optional latent signal rank for categorical blocks. Nuclear fits retain the leading singular components at this rank after five-fold response CV selects lambda. Initial directions are retained unless categorical culling is enabled.}
+\item{categorical_rank}{Optional latent signal rank for categorical blocks. Nuclear fits retain the leading singular components at this rank after five-fold response CV selects lambda. Rank-constrained nuclear norm uses this value as a fixed maximum rank (including zero). Initial directions are retained unless categorical culling is enabled.}
 
-\item{categorical_method}{CHOIR estimator: "mca" (default) or "nuclear_norm". Only categorical blocks use this setting. The selected estimator is used in observed, null and parametric-bootstrap fits. MCA centers/scales indicators. Nuclear norm fits penalized multinomial likelihood with centering on the latent signal; five-fold response CV selects lambda and rank, and the selected penalty is fixed in null and bootstrap refits. Main passes raw categorical data to the CHOIR extractor.}
+\item{categorical_method}{CHOIR estimator: "mca" (default), "nuclear_norm", or "rank_constrained_nuclear_norm". Only categorical blocks use this setting. The selected estimator is used in observed, null and parametric-bootstrap fits. MCA centers/scales indicators. Nuclear norm fits penalized multinomial likelihood with centering on the latent signal; five-fold response CV selects lambda and the selected penalty is fixed in null and bootstrap refits. Rank-constrained nuclear norm uses proximal gradient fitting with an explicit rank constraint; five-fold response CV jointly selects the maximum rank and lambda unless the rank cap is supplied. Main passes prepared categorical data to the CHOIR extractor.}
 
-\item{categorical_lambda_grid}{Optional finite nonnegative penalties for nuclear five-fold response CV selection. NULL uses factors 1.05, 0.75, 0.45, 0.25, and 0.1 times the intercept-only score spectral norm. Ignored for MCA.}
+\item{categorical_lambda_grid}{Optional finite nonnegative penalties in absolute units for nuclear five-fold response CV selection. NULL uses factors 1.05, 0.75, 0.45, 0.25, and 0.1 times the intercept-only score spectral norm (computed separately for each training fold by rank-constrained nuclear norm). Ignored for MCA.}
+
+\item{categorical_rank_grid}{Optional nonnegative integer rank caps for rank-constrained nuclear-norm CV, clipped at the feasible rank for each block. NULL starts at 0 through min(10, feasible rank) and expands a binding upper boundary. Ignored when categorical_rank is supplied or when using another estimator.}
 
 \item{categorical_cull}{Apply rank culling using simulated categorical null angles. Defaults to FALSE, retaining the initial categorical rank.}
 

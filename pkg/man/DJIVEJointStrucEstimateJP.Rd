@@ -15,7 +15,8 @@ DJIVEJointStrucEstimateJP(
   theta0 = 45,
   optArgin = list(),
   iprint = F,
-  figdir = NULL
+  figdir = NULL,
+  loading_datablock = NULL
 )
 }
 \arguments{
@@ -38,6 +39,8 @@ DJIVEJointStrucEstimateJP(
 \item{iprint}{Print the figures or not.}
 
 \item{figdir}{If not `NULL`, will be parsed as directory for storing the figures.}
+
+\item{loading_datablock}{Optional list of observed, preprocessed feature-by-sample matrices used to enforce the loading-space angle constraints. NULL uses the legacy score-only joint search.}
 }
 \value{
 A list containing:
@@ -45,6 +48,7 @@ A list containing:
     \item{outMap}{Mapping between joint block index set and estimated partially shared structure.}
     \item{keyIdxMap}{Mapping between joint block index and data blocks.}
     \item{anglesMap}{Mapping between joint block index and angle estimates.}
+    \item{loadingAnglesMap}{Loading angles in degrees for accepted directions, with one row per block. Empty in the legacy score-only search.}
     \item{jointBlockOrder}{Record of the order of joint blocks.}
   }
 }

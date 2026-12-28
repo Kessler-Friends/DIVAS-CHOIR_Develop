@@ -139,13 +139,41 @@ ccpOutVisualMJ <- function(angleHats, phiBars, dataname, iprint = NULL, figdir =
 
 
 
+# The original DIVAS loading constraint is cos^2(psi) ||Xv||^2 <=
+# ||U^T Xv||^2. Both sides are PSD quadratic forms, so the existing
+# penalty CCP solver can process them without a different optimizer.
+joint_loading_quadratics <- function(X, U, bound) {
+  if (!is.matrix(X) || !is.numeric(X) || any(!is.finite(X)) ||
+      !is.matrix(U) || nrow(X) != nrow(U) ||
+      length(bound) != 1L || !is.finite(bound) || bound < 0 || bound > 90)
+    stop("Invalid data matrix, loading basis, or loading angle bound.")
+  G <- crossprod(X)
+  P <- crossprod(crossprod(U, X))
+  # Common positive scaling preserves the feasible set and keeps the
+  # magnitude of these constraints comparable with the score constraints.
+  scale <- norm(G, "2")
+  if (!is.finite(scale) || scale <= 0) stop("A positive-rank block has no loading variation.")
+  list(Q1 = cos(bound * pi / 180)^2 * G / scale,
+       Q2 = P / scale, gram = G / scale, bound = bound)
+}
+
+# Evaluate the actual angle after the slack-based optimizer returns.
+joint_loading_angle <- function(v, constraint) {
+  v <- as.numeric(v)
+  total <- as.numeric(crossprod(v, constraint$gram %*% v))
+  projected <- as.numeric(crossprod(v, constraint$Q2 %*% v))
+  if (!is.finite(total) || total <= 1e-14 || !is.finite(projected)) return(NA_real_)
+  acos(sqrt(pmin(1, pmax(0, projected / total)))) * 180 / pi
+}
+
 ### Main function
 #-----------------------------------------------------------------------------
 # Depends on penaltyCCPJPEarlyStop,
 # Depends on ccpOutVisualMJ, Idx2numMJ (defined above)
 BlockJointStrucEstimateJP <- function(
     blockIn, dataname, VBars, phiBars, rBars, curRanks, outMap,
-    theta0 = 45, optArgin = list(), iprint = F, figdir = NULL
+    theta0 = 45, optArgin = list(), iprint = F, figdir = NULL,
+    loading_constraints = NULL
 ) {
 
   nb <- length(blockIn)
@@ -175,6 +203,16 @@ BlockJointStrucEstimateJP <- function(
       # Mo1 <- cbind(Mo1, VBars[[ib]])
       Qc1[[ib]] <- tcrossprod(VBars[[ib]]) / cos(phiBars[ib] * pi / 180)^2
       Qc2[[ib]] <- diag(n)
+    }
+  }
+
+  # Only included blocks have the loading feasibility constraint in (2.8).
+  if (!is.null(loading_constraints)) {
+    for (ib in blockIdx) {
+      constraint <- loading_constraints[[ib]]
+      if (is.null(constraint)) stop("Missing loading constraint for included block.")
+      Qc1[[length(Qc1) + 1L]] <- constraint$Q1
+      Qc2[[length(Qc2) + 1L]] <- constraint$Q2
     }
   }
 
@@ -240,6 +278,8 @@ BlockJointStrucEstimateJP <- function(
   Vi <- matrix(0, nrow = nrow(V0), ncol = 0)
   #angles <- matrix(90, nrow = nb, ncol = max(ncol(V0), 1))
   angles <- matrix(0, nrow = nb, ncol = ncol(V0))
+  loadingAngles <- matrix(NA_real_, nrow = nb, ncol = 0L,
+                          dimnames = list(dataname, NULL))
 
 
   j <- 0
@@ -271,6 +311,23 @@ BlockJointStrucEstimateJP <- function(
       break
     }
 
+    if (!is.null(loading_constraints)) {
+      candidate_loadings <- vapply(seq_len(nb), function(ib) {
+        constraint <- loading_constraints[[ib]]
+        if (is.null(constraint)) NA_real_ else joint_loading_angle(opt_v, constraint)
+      }, numeric(1))
+      loading_bounds <- vapply(loading_constraints[blockIdx], function(x) x$bound, numeric(1))
+      # The CCP uses slack variables; verify the normalized direction against
+      # its actual angles, with a small angular tolerance for solver precision.
+      angle_tol <- 0.1
+      if (any(!is.finite(candidate_loadings[blockIdx])) ||
+          any(candidate_loadings[blockIdx] > loading_bounds + angle_tol)) {
+        cat(sprintf("Direction %d violates loading-space feasibility. Stop searching current joint block.\n", j))
+        break
+      }
+      loadingAngles <- cbind(loadingAngles, candidate_loadings)
+    }
+
     cat(sprintf("Direction %d converges.\n", j))
     Vi <- cbind(Vi, opt_v)
     curRanks <- curRanks + blockIn
@@ -289,5 +346,5 @@ BlockJointStrucEstimateJP <- function(
     angles <- angles[, 1:(ncol(Vi) + 1 * !any(curRanks + blockIn > rBars))]
   }
 
-  return(list(Vi = Vi, curRanks = curRanks, angles = angles))
+  return(list(Vi = Vi, curRanks = curRanks, angles = angles, loadingAngles = loadingAngles))
 }

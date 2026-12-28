@@ -1,3 +1,26 @@
+test_that("fixed nuclear intercept is an offset, including when a draw misses a level", {
+  raw <- data.frame(a = factor(rep(c('a','b'), 6)),
+                    b = factor(rep(c('x','y','z'), 4)))
+  z <- MatCenterDIVASCHOIR(raw, method = 'nuclear_norm')
+  groups <- attr(z, 'divaschoir_setup')$groups
+  p <- c(.8,.2,.6,.3,.1)
+  mu <- log(p)
+  for (rows in groups) mu[rows] <- mu[rows] - mean(mu[rows])
+  fixed <- choir_estimate_nuclear_norm(z, lambda = 50, fixed_mu = mu)
+  expect_identical(fixed$mu, mu)
+  expect_lt(max(abs(fixed$signal)), 1e-6)
+  expect_equal(unname(fixed$probability_matrix[,1]), p, tolerance = 1e-6)
+  free <- choir_estimate_nuclear_norm(z, lambda = 50)
+  expect_gt(max(abs(free$mu - mu)), .1)
+  expect_error(choir_estimate_nuclear_norm(z, lambda=2, fixed_mu=mu+1), 'fixed_mu')
+  expect_error(choir_estimate_nuclear_norm(z, lambda=2, fixed_mu=NA_real_), 'fixed_mu')
+  raw$a <- factor(rep('a',12), levels=c('a','b'))
+  empty <- MatCenterDIVASCHOIR(raw, allow_empty_levels=TRUE, method='nuclear_norm')
+  fit <- choir_estimate_nuclear_norm(empty, lambda=2, fixed_mu=mu)
+  expect_identical(fit$mu, mu)
+  expect_true(all(is.finite(fit$theta)))
+})
+
 test_that("CHOIR preparation distinguishes observed MCA and latent centering", {
   raw <- data.frame(a = factor(c("a", "a", "a", "b")),
                     b = factor(c("x", "y", "x", "y")))
@@ -97,11 +120,11 @@ test_that("all nuclear refits receive unchanged one-hot observations", {
   penalties <- list()
   # Substitute only the numerical estimator; exercise real preparation,
   # probability generation, simulation and both bootstrap stages.
-  local_mocked_bindings(choir_estimate_nuclear_norm = function(x, rank = NULL, lambda = NULL, lambda_grid = NULL, tol = 1e-7) {
+  local_mocked_bindings(choir_estimate_nuclear_norm = function(x, rank = NULL, lambda = NULL, lambda_grid = NULL, tol = 1e-7, fixed_mu = NULL) {
     calls <<- calls + 1L
     penalties[calls] <<- list(lambda)
     if (!all(x %in% c(0, 1))) stop("Nuclear refit received transformed observations")
-    mock_rank <- if (calls %in% c(3L, 1003L, 1004L, 1005L, 1006L)) 0L else 3L
+    mock_rank <- if (calls %in% c(2L, 1002L, 1003L, 1004L, 1005L)) 0L else 3L
     fit <- choir_estimate_mca(sweep(x, 1L, rowMeans(x), "-"), mock_rank)
     fit$method <- "nuclear_norm"
     fit$lambda <- if (is.null(lambda)) 0.7 else lambda
@@ -111,6 +134,7 @@ test_that("all nuclear refits receive unchanged one-hot observations", {
       fit$mu[rows] <- a - mean(a)
     }
     fit$probability_matrix <- x
+    if (!is.null(fixed_mu)) fit$mu <- as.numeric(fixed_mu)
     for (rows in attr(x, "divaschoir_setup")$groups) {
       logits <- sweep(fit$signal[rows, , drop = FALSE], 1L, fit$mu[rows], "+")
       a <- exp(sweep(logits, 2L, apply(logits, 2L, max), "-"))
@@ -120,7 +144,7 @@ test_that("all nuclear refits receive unchanged one-hot observations", {
   }, .package = "DIVAS")
   capture.output(fit <- DIVASCHOIRSignalExtract(list(cat = raw), fixed_rank = 2L,
     nsim = 2L, method = "nuclear_norm", seed = 29))
-  expect_equal(calls, 1006L)
+  expect_equal(calls, 1005L)
   expect_equal(fit$estimation[[1L]]$rank, 2L)
   expect_equal(fit$estimation[[1L]]$untruncated_rank, 3L)
   expect_equal(fit$estimation[[1L]]$null_reference_rank, 2L)
@@ -159,17 +183,17 @@ test_that("nuclear culling can reject every direction and skips retained refits"
   # Exercise real null simulation, angle bootstrapping, culling and empty-space
   # outputs; replace only the expensive nuclear optimization.
   local_mocked_bindings(choir_estimate_nuclear_norm = function(x, rank = NULL,
-      lambda = NULL, lambda_grid = NULL, tol = 1e-7) {
+      lambda = NULL, lambda_grid = NULL, tol = 1e-7, fixed_mu = NULL) {
     penalties[length(penalties) + 1L] <<- list(lambda)
     fit <- choir_estimate_mca(sweep(x, 1L, rowMeans(x), "-"), 3L)
     fit$lambda <- if (is.null(lambda)) 0.7 else lambda
-    fit$mu <- numeric(nrow(x))
+    fit$mu <- if (is.null(fixed_mu)) numeric(nrow(x)) else as.numeric(fixed_mu)
     fit$probability_matrix <- x
     fit
   }, .package = "DIVAS")
   capture.output(fit <- DIVASCHOIRSignalExtract(list(cat = raw), fixed_rank = 2L,
     nsim = 2L, method = "nuclear_norm", cull_rank = TRUE, cull = 0, seed = 19))
-  expect_length(penalties, 1004L) # Original, null reference, 1,000 null, 2 angle fits.
+  expect_length(penalties, 1003L) # Original, 1,000 null, 2 angle fits.
   expect_null(penalties[[1L]])
   expect_true(all(vapply(penalties[-1L], identical, logical(1), 0.7)))
   expect_equal(fit$estimation[[1L]]$rank, 2L)
@@ -222,7 +246,7 @@ test_that("unculled nuclear runs can skip null fits and use a separate refit tol
                     c=factor(sample(c("l","m"),30,TRUE)))
   tolerances <- numeric()
   local_mocked_bindings(choir_estimate_nuclear_norm=function(x, rank=NULL,
-      lambda=NULL, lambda_grid=NULL, tol=1e-7) {
+      lambda=NULL, lambda_grid=NULL, tol=1e-7, fixed_mu=NULL) {
     tolerances <<- c(tolerances,tol)
     fit <- choir_estimate_mca(sweep(x,1L,rowMeans(x),"-"),3L)
     fit$lambda <- 0.7; fit$mu <- numeric(nrow(x)); fit$probability_matrix <- x

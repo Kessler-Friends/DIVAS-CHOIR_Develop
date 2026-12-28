@@ -59,15 +59,17 @@ MatCenterJP <- function(X, iColCent = F, iRowCent = F) {
 #'   zero row. This is used for bootstrap samples so all draws have the same
 #'   category rows as the observed block.
 #'
-#' @param method Either mca or nuclear_norm; selects preparation only.
+#' @param method Either mca, nuclear_norm, or rank_constrained_nuclear_norm;
+#'   both nuclear-norm methods use the same one-hot preparation.
 #' @return A numeric matrix with categories/features in rows and samples in
 #'   columns.
 #'
 #' @export
 MatCenterDIVASCHOIR <- function(block, allow_empty_levels = FALSE,
-                                method = c("mca", "nuclear_norm")) {
+                                method = c("mca", "nuclear_norm", "rank_constrained_nuclear_norm")) {
   method <- match.arg(method)
-  prepare <- switch(method, mca = choir_prepare_mca, nuclear_norm = choir_prepare_nuclear)
+  prepare <- switch(method, mca = choir_prepare_mca, nuclear_norm = choir_prepare_nuclear,
+                    rank_constrained_nuclear_norm = choir_prepare_nuclear)
   if (!is.null(attr(block, "divaschoir_variable_levels"))) {
     previous <- attr(block, "divaschoir_method")
     if (is.null(previous)) previous <- "mca"
@@ -97,7 +99,9 @@ MatCenterDIVASCHOIR <- function(block, allow_empty_levels = FALSE,
          rows = colnames(indicator_matrix))
   }, names(block), indicator_list)
   attr(x, "divaschoir_p_hat") <- p_hat
-  prepare(x)
+  x <- prepare(x)
+  attr(x, "divaschoir_method") <- method
+  x
 }
 
 # MCA: center and scale the shared one-hot matrix.

@@ -15,19 +15,42 @@
 #' @param continuous_datablock Optional alias for datablock, for calls using the categorical interface.
 #' @param categorical_datablock A list of categorical matrices or data.frames. Data.frames have samples as rows and categorical variables as columns; matrices have categories as rows and samples as columns.
 #' @param categorical_rank Optional latent signal rank. Nuclear fits retain this many
-#'   leading singular components after selecting lambda by five-fold response CV.
+#'   leading singular components after selecting lambda by five-fold response CV;
+#'   rank-constrained nuclear norm uses this value as a fixed maximum rank (including zero).
 #' @param categorical_cull Apply rank culling using simulated categorical null angles. Defaults to FALSE, retaining the initial categorical rank.
-#' @param categorical_method Either mca or nuclear_norm. Nuclear norm selects
-#'   lambda by five-fold response CV, fixing lambda and truncating to the requested rank in refits.
+#' @param categorical_method Either mca, nuclear_norm, or rank_constrained_nuclear_norm.
+#'   Nuclear norm selects lambda by five-fold response CV, fixing lambda and
+#'   truncating to the requested rank in refits. Rank-constrained nuclear norm
+#'   uses an explicit rank constraint and proximal gradient fitting with joint
+#'   rank/penalty selection by five-fold response CV.
 #' @param categorical_lambda_grid Optional finite nonnegative nuclear penalties
 #'   to score by five-fold response CV. NULL uses factors 1.05, 0.75, 0.45, 0.25, and 0.1 times
-#'   the intercept-only score spectral norm. Ignored for MCA.
+#'   the intercept-only score spectral norm (computed per training fold for
+#'   rank-constrained nuclear norm). Ignored for MCA.
+#' @param categorical_rank_grid Optional nonnegative integer rank caps for
+#'   rank-constrained nuclear-norm CV. NULL searches 0 through min(10, feasible rank)
+#'   and expands a binding upper boundary. Caps above the feasible rank are reduced.
+#'   Ignored if categorical_rank is supplied or another estimator is used.
 #' @param categorical_simulate_null Compute categorical null diagnostics; required for culling.
 #' @param categorical_bootstrap_tol Nuclear refit tolerance; original/CV fits retain 1e-7.
 #' @param categorical_null_nsim Number of categorical null simulations (default 1000),
 #'   separate from nsim bootstrap samples.
 #' @param categorical_cull_fraction Multiplier of the categorical null-angle bound,
-#'   in (0, 0.5]. Defaults to 0.5 for categorical blocks.
+#'   in (0, 1]. Defaults to 0.5 for all categorical methods.
+#' @param categorical_cull_loadings If categorical culling is enabled, also
+#'   require the loading-space perturbation to pass its relative null-angle
+#'   cutoff when informative. Defaults to FALSE (score-only culling).
+#' @param joint_loading_constraint Include loading-space feasibility constraints
+#'   for both continuous and categorical blocks in joint estimation (default TRUE).
+#'   Uses the preprocessed continuous/MCA observations and a categorical
+#'   loading representation for multinomial estimators. FALSE retains the legacy search.
+#' @param categorical_joint_loading_representation For multinomial estimators,
+#'   "latent_utility" (default) uses a conditional Gumbel utility draw centered
+#'   across subjects and within each variable's categories. "centered_indicator"
+#'   retains the experimental probability-scale proxy. Ignored for MCA.
+#' @param categorical_joint_loading_seed Optional independent seed for latent
+#'   loading draws, defaulting to seed. Each block uses a distinct derived seed;
+#'   NULL with seed=NULL uses the current random stream. Does not affect signal fitting.
 #' @importFrom MASS ginv
 #' @return A list containing DIVAS integration results. Most important ones include
 #'   \describe{
@@ -69,16 +92,37 @@ DIVASmain <- function(
     figdir = NULL, seed = NULL, ReturnDetail = FALSE,
     categorical_datablock = NULL, categorical_rank = NULL,
     categorical_cull = FALSE, continuous_datablock = NULL,
-    categorical_method = c("mca", "nuclear_norm"), categorical_lambda_grid = NULL,
+    categorical_method = c("mca", "nuclear_norm", "rank_constrained_nuclear_norm"), categorical_lambda_grid = NULL,
     categorical_simulate_null = TRUE, categorical_bootstrap_tol = 1e-7,
     categorical_null_nsim = 1000L,
-    categorical_cull_fraction = 0.5
+    categorical_cull_fraction = 0.5,
+    categorical_rank_grid = NULL,
+    categorical_cull_loadings = FALSE,
+    joint_loading_constraint = TRUE,
+    categorical_joint_loading_representation = c("latent_utility", "centered_indicator"),
+    categorical_joint_loading_seed = NULL
   ){
   categorical_method <- match.arg(categorical_method)
+  categorical_joint_loading_representation <- match.arg(categorical_joint_loading_representation)
+  if (!is.null(categorical_joint_loading_seed) &&
+      (!is.numeric(categorical_joint_loading_seed) || length(categorical_joint_loading_seed) != 1L ||
+       !is.finite(categorical_joint_loading_seed) ||
+       categorical_joint_loading_seed != trunc(categorical_joint_loading_seed) ||
+       abs(categorical_joint_loading_seed) > .Machine$integer.max)) {
+    stop("categorical_joint_loading_seed must be NULL or a finite integer seed.")
+  }
+  if (!is.logical(joint_loading_constraint) || length(joint_loading_constraint) != 1L ||
+      is.na(joint_loading_constraint)) {
+    stop("joint_loading_constraint must be TRUE or FALSE.")
+  }
+  if (!is.logical(categorical_cull_loadings) || length(categorical_cull_loadings) != 1L ||
+      is.na(categorical_cull_loadings)) {
+    stop("categorical_cull_loadings must be TRUE or FALSE.")
+  }
   if (!is.numeric(categorical_cull_fraction) || length(categorical_cull_fraction) != 1L ||
       !is.finite(categorical_cull_fraction) || categorical_cull_fraction <= 0 ||
-      categorical_cull_fraction > 0.5) {
-    stop("categorical_cull_fraction must be a number in (0, 0.5].")
+      categorical_cull_fraction > 1) {
+    stop("categorical_cull_fraction must be a number in (0, 1].")
   }
   if (!is.null(continuous_datablock)) {
     if (!is.null(datablock)) {
@@ -165,7 +209,8 @@ DIVASmain <- function(
       method = categorical_method,
       lambda_grid = categorical_lambda_grid,
       simulate_null = categorical_simulate_null, bootstrap_tol = categorical_bootstrap_tol,
-      null_nsim = categorical_null_nsim
+      null_nsim = categorical_null_nsim, rank_grid = categorical_rank_grid,
+      cull_loadings = categorical_cull_loadings
     )
     categorical_datablock <- Phase1_categorical$preparedBlocks
   } else {
@@ -193,6 +238,28 @@ DIVASmain <- function(
   # Continue the original DIVAS pipeline with both types of signal spaces.
   continuous_nb <- nb
   categorical_analysis <- if (categorical_nb > 0) Phase1_categorical$analysisBlocks else list()
+  # The joint constraint must use observed data, not the fitted low-rank
+  # natural-parameter matrix whose image already lies in the estimated space.
+  # For multinomial blocks the default is one fixed conditional Gumbel draw
+  # on the fitted logit scale; reuse the same matrix for every candidate.
+  latent_seed <- if (is.null(categorical_joint_loading_seed)) seed else categorical_joint_loading_seed
+  categorical_loading_seeds <- rep(NA_integer_, categorical_nb)
+  categorical_loading_blocks <- if (joint_loading_constraint) lapply(seq_len(categorical_nb), function(ib) {
+    if (Phase1_categorical$rBars[ib] == 0L) return(NULL)
+    x <- categorical_datablock[[ib]]
+    if (categorical_method == "mca") return(x)
+    if (categorical_joint_loading_representation == "centered_indicator")
+      return(sweep(x, 1L, rowMeans(x), "-"))
+    block_seed <- if (is.null(latent_seed)) NULL else
+      as.integer((as.double(latent_seed) + ib - 1) %% .Machine$integer.max)
+    if (!is.null(block_seed)) categorical_loading_seeds[ib] <<- block_seed
+    choir_latent_loading_matrix(x, categorical_analysis[[ib]],
+      Phase1_categorical$estimation[[ib]]$mu,
+      attr(x, "divaschoir_setup")$groups, seed = block_seed)
+  }) else list()
+  if (joint_loading_constraint) names(categorical_loading_blocks) <- categorical_dataname
+  names(categorical_loading_seeds) <- categorical_dataname
+  loading_datablock <- if (joint_loading_constraint) c(datablock, categorical_loading_blocks) else NULL
   datablock <- c(datablock, categorical_analysis)
   dataname <- c(dataname, categorical_dataname)
   nb <- length(datablock)
@@ -214,7 +281,8 @@ DIVASmain <- function(
   # Step 2: Estimate joint and partially joint structure
   Phase2 <- DJIVEJointStrucEstimateJP(
     VBars = Phase1$VBars, UBars = Phase1$UBars, phiBars =  Phase1$phiBars, psiBars =  Phase1$psiBars,
-    rBars = Phase1$rBars, dataname = dataname, iprint = iprint, figdir = figdir
+    rBars = Phase1$rBars, dataname = dataname, iprint = iprint, figdir = figdir,
+    loading_datablock = loading_datablock
   )
 
   # outMap <- Phase2[[1]]
@@ -240,6 +308,11 @@ DIVASmain <- function(
   outstruct$categorical_method <- categorical_method
   outstruct$Phase1_combined <- Phase1
   outstruct$jointBasisMapRaw <- Phase2$outMap
+  outstruct$joint_loading_constraint <- joint_loading_constraint
+  outstruct$joint_loading_angles <- Phase2$loadingAnglesMap
+  outstruct$categorical_joint_loading_representation <- categorical_joint_loading_representation
+  outstruct$categorical_joint_loading_seeds <- categorical_loading_seeds
+  outstruct$categorical_joint_loading_blocks <- categorical_loading_blocks
 
   # Automatically generate keymapname from keymapid
   ids <- as.integer(names(outstruct$keyIdxMap))

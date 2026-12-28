@@ -2,11 +2,12 @@
 \alias{MatCenterDIVASCHOIR}
 \title{Construct MCA input for categorical DIVAS blocks}
 \usage{
-MatCenterDIVASCHOIR(block, allow_empty_levels = FALSE, method = c("mca", "nuclear_norm"))
+MatCenterDIVASCHOIR(block, allow_empty_levels = FALSE,
+  method = c("mca", "nuclear_norm", "rank_constrained_nuclear_norm"))
 }
 \arguments{
 \item{block}{A data frame or matrix with subjects in rows and categorical variables in columns.}
-\item{method}{Preparation method. MCA centers and scales one-hot indicators; nuclear_norm preserves zero/one observations and enforces latent centering during likelihood estimation.}
+\item{method}{Preparation method. MCA centers and scales one-hot indicators; nuclear_norm and rank_constrained_nuclear_norm preserve zero/one observations and initialize centered latent parameters for likelihood estimation.}
 \item{allow_empty_levels}{If TRUE, retain an unobserved factor level as a zero row. Bootstrap draws use this to keep the same category rows as the observed block.}
 }
 \value{

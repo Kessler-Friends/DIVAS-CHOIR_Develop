@@ -1,3 +1,8 @@
+choir_feature_culling_applies <- function(cull_rank, cull_loadings, null_bound) {
+  isTRUE(cull_rank) && isTRUE(cull_loadings) &&
+    is.finite(null_bound) && null_bound > 1e-5
+}
+
 #' Signal Extraction for DIVASCHOIR Categorical Blocks
 #'
 #' DIVASmain prepares observed categorical blocks before calling this function.
@@ -10,24 +15,43 @@
 #' @param nsim An integer specifying the number of bootstrap samples.
 #' @param iplot A logical to indicate whether plots should be generated for
 #'   visualizing singular values.
-#' @param cull A numeric value for the culling parameter to adjust signal rank; defaults to 0.5.
+#' @param cull Multiplier of the categorical null-angle bound. Defaults to 0.5
+#'   for all categorical methods.
 #' @param seed Optional. An integer to set the seed for the random number
 #'   generator.
 #' @param fixed_rank Optional. A positive integer, or one positive integer per
 #'   categorical block. For nuclear norm, truncate the fitted latent signal to this rank.
+#'   For rank-constrained nuclear norm, use this as the maximum rank (zero is allowed).
 #' @param cull_rank Apply rank culling using simulated categorical null angles.
 #'   Defaults to FALSE, retaining all initial signal directions.
 #'   No direction is forced to remain: if none pass, return rank zero and
 #'   empty bases/caches, with 90-degree angle placeholders.
-#' @param method CHOIR estimator: "mca" or "nuclear_norm". The same
+#' @param cull_loadings When rank culling is enabled, also require the loading
+#'   perturbation angle to be below the same fraction of its own null bound.
+#'   Defaults to FALSE (score-only culling). A degenerate loading null bound
+#'   of approximately zero is uninformative and is not used to cull.
+#' @param method CHOIR estimator: "mca", "nuclear_norm", or
+#'   "rank_constrained_nuclear_norm". The same
 #'   estimator is used for original, null and bootstrap data. Nuclear norm uses
 #'   five-fold response CV to select lambda; refits retain the requested leading directions.
+#'   Rank-constrained nuclear norm selects the rank cap and lambda jointly unless fixed.
+#'   Signal bootstrap refits fix the selected lambda and use the realized initial
+#'   rank (or retained rank after culling) as the maximum rank, without CV.
 #' @param lambda_grid Optional nonnegative penalties for nuclear five-fold response CV selection.
 #'   NULL uses factors 1.05, 0.75, 0.45, 0.25, and 0.1 times the spectral norm
-#'   of the centered intercept-only score; ignored for MCA.
+#'   of the centered intercept-only score; ignored for MCA. For rank-constrained
+#'   nuclear norm, default penalties are scaled separately in each training fold.
+#' @param rank_grid Optional nonnegative integer rank caps for rank-constrained
+#'   nuclear-norm CV, shared across blocks and capped at each block's feasible rank.
+#'   NULL starts at 0 through min(10, feasible rank) and expands a binding upper
+#'   boundary. Ignored for other methods or when fixed_rank is supplied.
 #'
 #' @param simulate_null Compute null-angle diagnostics. Must be TRUE when cull_rank is TRUE.
+#'   Null draws use observed empirical marginal probabilities. Nuclear null fits
+#'   fix their intercept to the category-centered log of those marginals and
+#'   estimate only eta, using the observed-data selected penalty.
 #' @param bootstrap_tol Nuclear refit convergence tolerance. Original/CV fits use 1e-7.
+#'   Rank-constrained null and bootstrap refits can use up to 5000 iterations.
 #' @param null_nsim Positive integer number of categorical null simulations.
 #'   Defaults to 1000; separate from the number of bootstrap samples.
 #' @return A list containing:
@@ -46,17 +70,24 @@
 #'     \item{rankDiagnostics}{Per-block bootstrap angle quantiles and culling cutoffs.}
 #'     \item{nullAngleCaches}{Per-block sample-space and category-space angles
 #'       from null_nsim null leading directions to one fixed rank-r subspace
-#'       estimated from an independent null draw under theta = mu.}
+#'       estimated from the observed block before rank culling.}
 #'   }
 #'
 #' @export
 DIVASCHOIRSignalExtract <- function(
     datablock, nsim = 400,
-    iplot = FALSE, cull = 0.5, seed = NULL, fixed_rank = NULL,
-    cull_rank = FALSE, method = c("mca", "nuclear_norm"), lambda_grid = NULL,
-    simulate_null = TRUE, bootstrap_tol = 1e-7, null_nsim = 1000L
+    iplot = FALSE, cull = 0.5,
+    seed = NULL, fixed_rank = NULL,
+    cull_rank = FALSE, method = c("mca", "nuclear_norm", "rank_constrained_nuclear_norm"), lambda_grid = NULL,
+    simulate_null = TRUE, bootstrap_tol = 1e-7, null_nsim = 1000L, rank_grid = NULL,
+    cull_loadings = FALSE
 ) {
   method <- match.arg(method)
+  if (!is.logical(cull_loadings) || length(cull_loadings) != 1L || is.na(cull_loadings))
+    stop("cull_loadings must be TRUE or FALSE.")
+  if (method == "rank_constrained_nuclear_norm" && (!is.numeric(cull) ||
+      length(cull) != 1L || !is.finite(cull) || cull <= 0 || cull > 1))
+    stop("cull must be a number in (0, 1] for rank-constrained nuclear norm.")
   if (length(bootstrap_tol) != 1L || !is.finite(bootstrap_tol) || bootstrap_tol <= 0)
     stop("bootstrap_tol must be a finite positive number")
   if (length(null_nsim) != 1L || !is.numeric(null_nsim) || !is.finite(null_nsim) ||
@@ -67,9 +98,52 @@ DIVASCHOIRSignalExtract <- function(
   prepare <- function(block, allow_empty_levels = FALSE)
     MatCenterDIVASCHOIR(block, allow_empty_levels, method)
   block_lambda <- NULL
-  estimate <- if (method == "mca") choir_estimate_mca else function(x, rank = NULL) {
+  refit_stage <- NA_character_
+  refit_draw <- NA_integer_
+  refit_diagnostics <- list()
+  estimate <- if (method == "mca") choir_estimate_mca else if (method == "rank_constrained_nuclear_norm") {
+    function(x, rank = NULL, fixed_mu = NULL) {
+      if (is.null(block_lambda)) {
+        # Select tuning parameters only on the original observed block.
+        fit <- choir_estimate_rank_constrained_nuclear_norm(x,
+          rank = if (is.null(fixed_rank)) NULL else rank,
+          lambda_grid = lambda_grid, rank_grid = rank_grid, tol = 1e-7)
+      } else {
+        # All refits are conditional on a stage-specific rank and the original
+        # selected penalty. Do not pass CV grids or repeat model selection.
+        if (is.null(rank)) stop("A fixed rank cap is required for a bootstrap/null refit.")
+        fit <- choir_estimate_rank_constrained_nuclear_norm(x,
+          rank = rank, lambda = block_lambda, tol = bootstrap_tol, fixed_mu = fixed_mu,
+          max_iter = 5000L)
+        last <- if (is.data.frame(fit$trace) && nrow(fit$trace))
+          utils::tail(fit$trace, 1L) else list()
+        scalar <- function(value) if (length(value)) as.numeric(value[[1L]]) else NA_real_
+        diagnostic <- data.frame(stage = refit_stage, draw = refit_draw,
+          rank_cap = rank, lambda = block_lambda, iterations = scalar(fit$iterations),
+          converged = isTRUE(fit$converged), objective = scalar(fit$objective),
+          relative_objective_change = scalar(last$relative_objective_change),
+          stationarity = scalar(last$stationarity), step_size = scalar(last$step_size))
+        refit_diagnostics[[length(refit_diagnostics) + 1L]] <<- diagnostic
+        if (isTRUE(fit$converged) && isTRUE(fit$iterations > 1000L)) {
+          cat(sprintf("%s refit %d converged after %d iterations (extended budget).\n",
+                      refit_stage, refit_draw, fit$iterations))
+          flush(stdout())
+        }
+        if (!isTRUE(fit$converged))
+          stop(sprintf(paste0("Rank-constrained nuclear-norm %s refit %d did not converge: %s; ",
+                "rank cap %d, lambda %.8g, iterations %s, relative objective change %.3g, ",
+                "stationarity %.3g, step size %.3g"), refit_stage, refit_draw,
+                fit$convergence_reason, rank, block_lambda, diagnostic$iterations,
+                diagnostic$relative_objective_change, diagnostic$stationarity, diagnostic$step_size),
+                call. = FALSE)
+      }
+      if (!fit$converged)
+        stop("Rank-constrained nuclear-norm signal refit did not converge: ", fit$convergence_reason)
+      fit
+    }
+  } else function(x, rank = NULL, fixed_mu = NULL) {
     fit <- choir_estimate_nuclear_norm(x, lambda = block_lambda, lambda_grid = lambda_grid,
-      tol = if (is.null(block_lambda)) 1e-7 else bootstrap_tol)
+      tol = if (is.null(block_lambda)) 1e-7 else bootstrap_tol, fixed_mu = fixed_mu)
     # Select lambda on the penalized likelihood, then truncate latent eta.
     # With no explicit initial rank, keep the penalty-selected initial rank.
     target <- if (is.null(block_lambda) && is.null(fixed_rank)) NULL else rank
@@ -163,9 +237,16 @@ DIVASCHOIRSignalExtract <- function(
   }
 
   if (!is.null(fixed_rank)) {
+    if (method == "rank_constrained_nuclear_norm" && (!is.numeric(fixed_rank) ||
+        any(!is.finite(fixed_rank) | fixed_rank < 0 | fixed_rank != floor(fixed_rank) |
+            fixed_rank > .Machine$integer.max)))
+      stop("`fixed_rank` must contain nonnegative integers for rank-constrained nuclear norm.")
     fixed_rank <- as.integer(fixed_rank)
     if (length(fixed_rank) == 1L) fixed_rank <- rep(fixed_rank, nb)
-    if (length(fixed_rank) != nb || anyNA(fixed_rank) || any(fixed_rank < 1L)) {
+    min_rank <- if (method == "rank_constrained_nuclear_norm") 0L else 1L
+    if (length(fixed_rank) != nb || anyNA(fixed_rank) || any(fixed_rank < min_rank)) {
+      if (method == "rank_constrained_nuclear_norm")
+        stop("`fixed_rank` must be a nonnegative integer or one nonnegative integer per categorical block.")
       stop("`fixed_rank` must be a positive integer or one positive integer per categorical block.")
     }
   }
@@ -206,6 +287,7 @@ DIVASCHOIRSignalExtract <- function(
     cat("Categorical datablock dimensions:", d, "features;", n, "samples \n")
 
     block_lambda <- NULL
+    refit_diagnostics <- list()
     initial_fit <- estimate(datablockc,
       rank = if (is.null(fixed_rank)) 5L else fixed_rank[ib])
     rHat <- initial_fit$rank
@@ -220,11 +302,26 @@ DIVASCHOIRSignalExtract <- function(
     analysisBlocks[[ib]] <- if (method == "mca") datablockc else signal_hat
 
     estimation[[ib]] <- list(method = method, rank = rHat, untruncated_rank = initial_fit$untruncated_rank,
-      rank_method = if (method == "nuclear_norm") "post_fit_svd_truncation" else "svd", lambda = initial_fit$lambda,
+      rank_method = switch(method, nuclear_norm = "post_fit_svd_truncation",
+        rank_constrained_nuclear_norm = "rank_constraint", mca = "svd"), lambda = initial_fit$lambda,
       mu = initial_fit$mu, converged = initial_fit$converged, objective = initial_fit$objective,
       selection = initial_fit$selection, selection_method = initial_fit$selection_method,
       cv_folds = initial_fit$cv_folds, cv_seed = initial_fit$cv_seed,
       null_nsim = if (isTRUE(simulate_null)) null_nsim else 0L)
+    if (method == "rank_constrained_nuclear_norm") {
+      for (key in c("rank_cap", "effective_rank_cap", "selection_index", "lambda_factor",
+                    "lambda_scale", "cv_lambda_scales", "cv_fold_lambdas", "cv_fold_scores",
+                    "cv_fold_ranks", "cv_fold_iterations", "cv_fold_converged", "cv_n_scored",
+                    "cv_fold_sizes", "iterations", "convergence_reason"))
+        estimation[[ib]][[key]] <- initial_fit[[key]]
+      estimation[[ib]]$bootstrap_rank_policy <- "realized_rank"
+      estimation[[ib]]$cull_fraction <- cull
+      estimation[[ib]]$bootstrap_lambda <- block_lambda
+      estimation[[ib]]$bootstrap_max_iter <- 5000L
+      estimation[[ib]]$angle_rank_cap <- rHat
+      estimation[[ib]]$retained_rank_cap <- 0L
+      estimation[[ib]]$null_rank_cap <- if (isTRUE(simulate_null) && rHat > 0L) 1L else NA_integer_
+    }
     # A CV-selected intercept-only model has no subspaces to bootstrap.
     if (rHat == 0L) {
       UBars[[ib]] <- U_hat
@@ -246,23 +343,32 @@ DIVASCHOIRSignalExtract <- function(
     null_ranks <- integer()
     null_reference <- list(rank = NA_integer_)
     if (isTRUE(simulate_null)) {
-      # Under theta = mu, every sample has the same category probabilities.
-      # A zero MCA signal leaves only mu_clr in the softmax logits.
+      # Empirical marginals define the null intercept on the logit scale.
+      # Keep this observed-data intercept fixed across all nuclear null fits.
+      null_mu <- log(p_hat)
+      for (variable in variable_levels) {
+        rows <- match(variable$rows, rownames(datablockc))
+        null_mu[rows] <- null_mu[rows] - mean(null_mu[rows])
+      }
       null_signal <- matrix(0, d, n, dimnames = dimnames(datablockc))
-      probabilities_null <- fitted_category_probs(null_signal, p_hat, variable_levels, initial_fit$mu)
+      probabilities_null <- fitted_category_probs(null_signal, p_hat, variable_levels, null_mu)
+      estimation[[ib]]$null_mu <- null_mu
+      estimation[[ib]]$null_intercept_fixed <- method != "mca"
       randAngleCache <- randAngleCacheLoad <- rep(NA_real_, null_nsim)
       null_ranks <- integer(null_nsim)
-      # Estimate the reference subspaces once and hold them fixed, as in
-      # randDirAngleMJ. Categorical null fits supply the random directions.
-      null_reference <- estimate(simulate_categorical(
-        probabilities_null, variable_levels, colnames(datablockc)
-      ), rank = rHat)
+      # Hold the observed, pre-culling signal subspaces fixed. Categorical
+      # null fits still supply the random directions under theta = mu.
+      null_reference <- initial_fit
       cat(sprintf("Simulating %d categorical null directions against fixed subspaces (theta = mu).\n", null_nsim))
       null_started <- proc.time()[[3L]]
       for (s in seq_along(randAngleCache)) {
-        null_fit1 <- estimate(simulate_categorical(
+        refit_stage <- "null"
+        refit_draw <- s
+        null_draw <- simulate_categorical(
           probabilities_null, variable_levels, colnames(datablockc)
-        ), rank = 1L)
+        )
+        null_fit1 <- if (method != "mca") estimate(null_draw, rank = 1L, fixed_mu = null_mu) else
+          estimate(null_draw, rank = 1L)
         null_ranks[s] <- null_fit1$rank
         if (s == 1L || s %% 10L == 0L || s == length(randAngleCache)) {
           cat(sprintf("Null simulation: %d/%d (%.1f seconds elapsed)\n",
@@ -291,7 +397,8 @@ DIVASCHOIRSignalExtract <- function(
     }
     rSteps[[ib]] <- rHat
 
-    # Categorical parametric bootstrap for perturbation-angle bounds.
+    # Categorical parametric bootstrap for perturbation-angle bounds. Use the
+    # realized initial rank rHat, not the possibly larger CV-selected rank cap.
     # Retain the initial rank unless culling is explicitly requested.
     PCAnglesCacheFullBoot <- matrix(90, nsim, rHat)
     PCAnglesCacheFullBootLoad <- matrix(90, nsim, rHat)
@@ -302,6 +409,8 @@ DIVASCHOIRSignalExtract <- function(
     angle_lambdas <- rep(NA_real_, nsim)
     angle_ranks <- integer(nsim)
     for (s in seq_len(nsim)) {
+      refit_stage <- "angle"
+      refit_draw <- s
       randX <- simulate_categorical(probabilities_hat, variable_levels,
                                        colnames(datablockc))
       svdRand <- estimate(randX, rank = rHat)
@@ -329,11 +438,20 @@ DIVASCHOIRSignalExtract <- function(
 
     subject_q95 <- apply(PCAnglesCacheFullBoot, 2L, stats::quantile, probs = 0.95)
     feature_q95 <- apply(PCAnglesCacheFullBootLoad, 2L, stats::quantile, probs = 0.95)
+    # Keep relative culling: a direction must be more certain than the
+    # selected fraction of the simulated random-direction angle bound.
     subject_cutoff <- randAngle * cull
     feature_cutoff <- randAngleLoad * cull
     validPC <- if (cull_rank) subject_q95 < subject_cutoff else rep(TRUE, rHat)
+    # A saturated category-contrast subspace can have a zero random loading
+    # angle. It cannot discriminate signal from chance in loading space.
+    feature_culling_applied <- choir_feature_culling_applies(cull_rank, cull_loadings, randAngleLoad)
+    if (feature_culling_applied)
+      validPC <- validPC & (feature_q95 < feature_cutoff)
     retained <- which(validPC)
     rBar <- length(retained)
+    if (method == "rank_constrained_nuclear_norm")
+      estimation[[ib]]$retained_rank_cap <- rBar
     # Rank zero has no angle column to summarize. Use the same empty-space
     # convention as an intercept-only initial fit.
     phiBar <- if (rBar > 0L) stats::quantile(PCAnglesCacheFullBoot[, rBar], 0.95) else 90
@@ -343,6 +461,7 @@ DIVASCHOIRSignalExtract <- function(
       feature_q95_deg = as.numeric(feature_q95),
       subject_random_deg = randAngle, feature_random_deg = randAngleLoad,
       subject_cutoff_deg = subject_cutoff, feature_cutoff_deg = feature_cutoff,
+      feature_culling_applied = feature_culling_applied,
       retained = validPC
     )
 
@@ -364,7 +483,10 @@ DIVASCHOIRSignalExtract <- function(
     }
     retained_lambdas <- rep(NA_real_, retained_nsim)
     retained_ranks <- integer(retained_nsim)
+    # Refit conditional on the retained rank rBar with the same selected penalty.
     for (s in seq_len(retained_nsim)) {
+      refit_stage <- "retained"
+      refit_draw <- s
       randX <- simulate_categorical(probabilities_bar, variable_levels,
                                        colnames(datablockc))
       svdRand <- estimate(randX, rank = rBar)
@@ -401,6 +523,8 @@ DIVASCHOIRSignalExtract <- function(
     estimation[[ib]]$null_ranks <- null_ranks
     estimation[[ib]]$null_reference_rank <- null_reference$rank
     estimation[[ib]]$null_valid_draws <- sum(is.finite(randAngleCache))
+    if (method == "rank_constrained_nuclear_norm")
+      estimation[[ib]]$refit_diagnostics <- do.call(rbind, refit_diagnostics)
   }
 
   # Plotting (if iplot is TRUE)

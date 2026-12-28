@@ -1,3 +1,53 @@
+test_that("inaccurate reconstruction retries the equivalent mean likelihood", {
+  actual_status <- CVXR::status
+  checks <- 0L
+  testthat::local_mocked_bindings(status = function(object) {
+    checks <<- checks + 1L
+    if (checks == 1L) "optimal_inaccurate" else actual_status(object)
+  }, .package = "CVXR")
+  x <- rep(c(-1, 1), each = 60)
+  raw <- data.frame(a = factor(c(rep("a",40),rep("b",20),rep("a",20),rep("b",40))))
+  expect_warning(fit <- choir_reconstruct(raw, matrix(x,ncol=1), "1", 1L),
+                 "Retrying categorical reconstruction")
+  reference <- glm(I(raw$a == "b") ~ x, family = binomial())
+  expect_identical(fit$status,"optimal")
+  expect_equal(fit$nll,as.numeric(-logLik(reference)),tolerance=1e-5)
+  expect_gte(checks,2L)
+})
+
+test_that("separate-variable reconstruction preserves the joint likelihood", {
+  actual_status <- CVXR::status
+  checks <- 0L
+  testthat::local_mocked_bindings(status = function(object) {
+    checks <<- checks + 1L
+    if (checks <= 2L) "optimal_inaccurate" else actual_status(object)
+  }, .package = "CVXR")
+  x <- rep(c(-1, 1), each = 60)
+  raw <- data.frame(a = factor(c(rep("a",40),rep("b",20),rep("a",20),rep("b",40))),
+                    b = factor(rep(c("x","y"),60)))
+  fit <- suppressWarnings(choir_reconstruct(raw,matrix(x,ncol=1),"1",1L))
+  reference <- glm(I(raw$a == "b") ~ x, family = binomial())
+  expect_identical(fit$status,"optimal")
+  expect_equal(fit$nll,as.numeric(-logLik(reference))+120*log(2),tolerance=1e-5)
+  expect_equal(colSums(fit$probabilities[1:2,]),rep(1,120),ignore_attr=TRUE)
+  expect_equal(colSums(fit$probabilities[3:4,]),rep(1,120),ignore_attr=TRUE)
+  expect_gte(checks,4L)
+})
+
+test_that("direct reconstruction fallback matches logistic likelihood and stationarity", {
+  x <- rep(c(-1,1),each=60)
+  raw <- data.frame(a=factor(c(rep("a",40),rep("b",20),rep("a",20),rep("b",40))))
+  z <- MatCenterDIVASCHOIR(raw,method="nuclear_norm")
+  fit <- choir_reconstruct_variable_optim(z,matrix(x,ncol=1),c(0,0),matrix(0,2,1),1000,1e-8)
+  reference <- glm(I(raw$a=="b")~x,family=binomial())
+  theta <- fit$mu+fit$B%*%t(matrix(x,ncol=1))
+  log_probs <- choir_log_softmax(theta,list(1:2))
+  expect_equal(-sum(z*log_probs),as.numeric(-logLik(reference)),tolerance=1e-7)
+  expect_lt(fit$gradient,1e-7)
+  expect_equal(sum(fit$mu),0,tolerance=1e-10)
+  expect_equal(sum(fit$B),0,tolerance=1e-10)
+})
+
 test_that("fixed-score binary likelihood agrees with ordinary logistic regression", {
   x <- rep(c(-1, 1), each = 60)
   raw <- data.frame(a = factor(c(rep("a", 40), rep("b", 20), rep("a", 20), rep("b", 40))))
@@ -54,6 +104,40 @@ test_that("reconstruction routes categorical blocks to likelihood and continuous
   expect_equal(catfit$method, "multinomial_fixed_scores")
 })
 
+test_that("cone solver errors recover the same likelihood with a checked gradient", {
+  local_mocked_bindings(choir_reconstruction_cone_status = function(...) "solver_error",
+                        .package = "DIVAS")
+  x <- rep(c(-1, 1), each = 60)
+  outcome <- c(rep(0,40),rep(1,20),rep(0,20),rep(1,40))
+  raw <- data.frame(a = factor(outcome))
+  fit <- suppressWarnings(choir_reconstruct(raw, matrix(x,ncol=1), "1", 1L))
+  reference <- glm(outcome ~ x, family=binomial())
+  expect_equal(as.numeric(fit$probabilities[2,]), as.numeric(fitted(reference)), tolerance=1e-6)
+  expect_true(all(vapply(fit$solver_details,function(d)d$mean_gradient<=1e-6,logical(1))))
+  expect_equal(fit$solver_details[[1]]$cvxr_status,"solver_error")
+  # Rescaled, correlated score columns represent the same likelihood.
+  V <- cbind(x*1e-3, (x+rep(c(-1,1),60))*1e-3)
+  scaled <- suppressWarnings(choir_reconstruct(raw, V, "1", 2L))
+  expect_equal(as.numeric(scaled$probabilities[2,]),as.numeric(fitted(reference)),tolerance=1e-5)
+  expect_lte(scaled$solver_details[[1]]$mean_gradient,1e-6)
+})
+
+test_that("direct reconstruction handles sparse categories with many fixed directions", {
+  set.seed(30)
+  n <- 352L
+  V <- qr.Q(qr(matrix(rnorm(n*24L),n,24L)))
+  z <- matrix(0,5L,n)
+  y <- c(rep(1L,200L),rep(2L,100L),rep(3L,45L),rep(4L,6L),5L)
+  z[cbind(y,seq_len(n))] <- 1
+  fit <- choir_reconstruct_variable_optim(z,V,log(rowMeans(z)),matrix(0,5L,24L),1000L,1e-8)
+  logits <- cbind(fit$mu,fit$B) %*% t(cbind(1,V))
+  probabilities <- exp(choir_log_softmax(logits,list(1:5)))
+  gradient <- max(abs((probabilities-z) %*% cbind(1,V)/n))
+  expect_lt(gradient,1e-6)
+  expect_equal(gradient,fit$gradient,tolerance=1e-12)
+  expect_equal(colSums(probabilities),rep(1,n),tolerance=1e-10)
+})
+
 test_that("intercept-only categorical reconstruction returns marginal probabilities", {
   raw <- data.frame(a=factor(c("a","a","b","a","b","b")))
   fit <- choir_reconstruct(raw, matrix(0,6,0), character(), numeric())
@@ -71,7 +155,10 @@ test_that("main exposes likelihood coefficients and fixed scores for either extr
   local_mocked_bindings(
     DIVASCHOIRSignalExtract = function(datablock, method, ...) {
       prepared <- lapply(datablock, MatCenterDIVASCHOIR, method=method)
-      list(preparedBlocks=prepared, analysisBlocks=prepared,
+      latent <- matrix(c(-1,1)/sqrt(2),2,1) %*% t(V)
+      dimnames(latent) <- dimnames(prepared[[1]])
+      list(preparedBlocks=prepared, analysisBlocks=if (method == "mca") prepared else list(cat=latent),
+           estimation=list(list(mu=attr(prepared[[1]], "divaschoir_setup")$mu)),
            VBars=list(V), UBars=list(matrix(c(-1,1)/sqrt(2),2,1)),
            phiBars=5, psiBars=5, EHats=list(matrix(0,2,120)), rBars=1,
            singVals=list(1), singValsHat=list(1), rSteps=list(1),

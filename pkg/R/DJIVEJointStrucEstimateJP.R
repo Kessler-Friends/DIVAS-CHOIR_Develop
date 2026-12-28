@@ -11,19 +11,25 @@
 #' @param optArgin Aditional tuning parameters for optimisation.
 #' @param iprint Print the figures or not.
 #' @param figdir If not `NULL`, will be parsed as directory for storing the figures.
+#' @param loading_datablock Optional list of observed, preprocessed feature-by-sample
+#'   matrices used to enforce the loading-space angle constraints. NULL uses
+#'   the legacy score-only joint search.
 #'
 #' @return A list containing:
 #'   \describe{
 #'     \item{outMap}{Mapping between joint block index set and estimated partially shared structure.}
 #'     \item{keyIdxMap}{Mapping between joint block index and data blocks.}
 #'     \item{anglesMap}{Mapping between joint block index and angle estimates.}
+#'     \item{loadingAnglesMap}{Loading angles in degrees for accepted directions,
+#'       with one row per block. Empty in the legacy score-only search.}
 #'     \item{jointBlockOrder}{Record of the order of joint blocks.}
 #'   }
 #'
 #' @export
 DJIVEJointStrucEstimateJP <- function(
     VBars, UBars, phiBars, psiBars, rBars,
-    dataname = NULL, theta0 = 45, optArgin = list(), iprint = F, figdir = NULL
+    dataname = NULL, theta0 = 45, optArgin = list(), iprint = F, figdir = NULL,
+    loading_datablock = NULL
   ) {
 
   nb <- length(VBars)
@@ -33,7 +39,20 @@ DJIVEJointStrucEstimateJP <- function(
   outMap <- list()
   keyIdxMap <- list()
   anglesMap <- list()
+  loadingAnglesMap <- list()
   jointBlockOrder <- list()
+
+  loading_constraints <- NULL
+  if (!is.null(loading_datablock)) {
+    if (!is.list(loading_datablock) || length(loading_datablock) != nb)
+      stop("loading_datablock must contain one matrix per block.")
+    loading_constraints <- lapply(allIdx, function(ib) {
+      if (rBars[ib] == 0L) return(NULL)
+      if (ncol(loading_datablock[[ib]]) != nrow(VBars[[ib]]))
+        stop("Loading data and score basis have incompatible sample dimensions.")
+      joint_loading_quadratics(loading_datablock[[ib]], UBars[[ib]], psiBars[ib])
+    })
+  }
 
   flag <- FALSE
 
@@ -82,7 +101,8 @@ DJIVEJointStrucEstimateJP <- function(
       result_Joint <- BlockJointStrucEstimateJP(
         blockIn = blockIn, dataname = dataname, VBars = VBars, phiBars =phiBars,
         rBars = rBars, curRanks = curRanks, outMap = outMap, theta0 = theta0,
-        optArgin = optArgin, iprint = iprint, figdir = figdir
+        optArgin = optArgin, iprint = iprint, figdir = figdir,
+        loading_constraints = loading_constraints
       )
       Vi <- result_Joint$Vi
       curRanks <- result_Joint$curRanks
@@ -93,6 +113,8 @@ DJIVEJointStrucEstimateJP <- function(
         outMap[[as.character(t)]] <- Vi
         keyIdxMap[[as.character(t)]] <- blockIdx
         anglesMap[[as.character(t)]] <- angles
+        if (!is.null(loading_constraints))
+          loadingAnglesMap[[as.character(t)]] <- result_Joint$loadingAngles
         jointBlockOrder <- c(jointBlockOrder, as.character(t))
       }
 
@@ -109,7 +131,8 @@ DJIVEJointStrucEstimateJP <- function(
     }
   }
 
-  return(list(outMap = outMap, keyIdxMap = keyIdxMap, anglesMap = anglesMap, jointBlockOrder = jointBlockOrder))
+  return(list(outMap = outMap, keyIdxMap = keyIdxMap, anglesMap = anglesMap,
+              loadingAnglesMap = loadingAnglesMap, jointBlockOrder = jointBlockOrder))
 }
 
 

@@ -103,7 +103,7 @@ DJIVEAngleDiagnosticJP <- function(
         length(categorical_diagnostics) >= categorical_index &&
         !is.null(categorical_diagnostics[[categorical_index]])) {
       # Use the null references from categorical signal extraction. These
-      # describe categorical draws against a fixed estimated null subspace.
+      # describe categorical draws against the fixed observed signal subspace.
       reference <- categorical_diagnostics[[categorical_index]]
       randAngleTraits[ib] <- reference$subject_random_deg[1L]
       randAngleObjects[ib] <- reference$feature_random_deg[1L]
